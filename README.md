@@ -1,10 +1,19 @@
-# zotero-lsp
+# Zotero-LSP
 
 通过 Zotero 11 原生本地 HTTP API，在 Markdown、LaTeX 和 Typst 中补全引文、预览文献、查看引文大纲和打开 PDF。语言服务器用 Rust 编写，通过 `stdio` 通信。它只发送 GET 请求，不需要 API 密钥或 Zotero 插件，不读取 Zotero Profile。
 
 ## 安装并连接
 
-从 GitHub Release 下载对应平台的压缩包，按 `SHA256SUMS.txt` 核对后把可执行文件放入 `PATH`。也可以在仓库根目录运行 `just install`，或直接执行：
+从 [Zotero-LSP 最新稳定版](https://github.com/zhongyangchuwu/Zotero-LSP/releases/latest) 下载对应平台的压缩包，用同一版本的 [SHA256SUMS.txt](https://github.com/zhongyangchuwu/Zotero-LSP/releases/latest/download/SHA256SUMS.txt) 核对 SHA-256。解压后把 `zotero-lsp`（Windows 为 `zotero-lsp.exe`）放入 `PATH`。
+
+| 平台 | v1.0.0 下载 |
+| --- | --- |
+| Linux x86_64 | [zotero-lsp-v1.0.0-x86_64-unknown-linux-gnu.tar.gz](https://github.com/zhongyangchuwu/Zotero-LSP/releases/download/v1.0.0/zotero-lsp-v1.0.0-x86_64-unknown-linux-gnu.tar.gz) |
+| macOS Apple 芯片 | [zotero-lsp-v1.0.0-aarch64-apple-darwin.tar.gz](https://github.com/zhongyangchuwu/Zotero-LSP/releases/download/v1.0.0/zotero-lsp-v1.0.0-aarch64-apple-darwin.tar.gz) |
+| macOS Intel | [zotero-lsp-v1.0.0-x86_64-apple-darwin.tar.gz](https://github.com/zhongyangchuwu/Zotero-LSP/releases/download/v1.0.0/zotero-lsp-v1.0.0-x86_64-apple-darwin.tar.gz) |
+| Windows x86_64 | [zotero-lsp-v1.0.0-x86_64-pc-windows-msvc.zip](https://github.com/zhongyangchuwu/Zotero-LSP/releases/download/v1.0.0/zotero-lsp-v1.0.0-x86_64-pc-windows-msvc.zip) |
+
+上表对应 [v1.0.0 校验清单](https://github.com/zhongyangchuwu/Zotero-LSP/releases/download/v1.0.0/SHA256SUMS.txt)。也可以在 [Zotero-LSP 源码仓库](https://github.com/zhongyangchuwu/Zotero-LSP)根目录运行 `just install`，或直接执行：
 
 ```sh
 cargo install --locked --path .
@@ -140,4 +149,4 @@ python3 scripts/smoke-zotero11.py --zotero /opt/Zotero_linux-x86_64/zotero
 
 最后一步需要官方 Linux 版 Zotero 11、Python 3、`Xvfb`、`xvfb-run`、`xauth`、`xdotool` 和 `dbus-run-session`。脚本在 `target/` 下创建临时 HOME、Profile 和数据目录，分配独立回环端口，不使用 23119。只有测试脚本会在独立 Xvfb 中确认单次写入授权，向空库写入测试文献、生成的 PDF、笔记和批注。它检查真实 HTTP 增量请求、stdio 协议和断连重启，退出后清理测试数据。
 
-CI 在 PR 和推送 `main` 时执行格式、Clippy 和测试检查。首次发布前，在 GitHub 启用匹配 `v*` 的标签规则集，限制创建、更新和删除，并授予发布者创建权限。推送新的受保护 `vX.Y.Z` 标签时，工作流验证版本与两个 Cargo 文件一致，且提交已在 `main` 历史内。检查通过后，发布 Linux x86_64、macOS arm64/x86_64、Windows x86_64 归档和 `SHA256SUMS.txt`。详见[更新日志](CHANGELOG.md)。
+[CI](https://github.com/zhongyangchuwu/Zotero-LSP/actions/workflows/ci.yml) 在 PR 和推送 `main` 时检查格式、Clippy 和测试。首次发布前，在 GitHub 启用匹配 `v*` 的标签规则集，仅允许发布者创建标签，禁止更新和删除。推送新的受保护附注标签 `vX.Y.Z` 后，[Release](https://github.com/zhongyangchuwu/Zotero-LSP/actions/workflows/release.yml) 会核对两个 Cargo 文件中的版本，确认提交已在 `main` 历史内，重新运行 CI，在四个平台分别解压并验证可执行文件，再发布归档和 `SHA256SUMS.txt`。详见[更新日志](CHANGELOG.md)。

@@ -1,6 +1,6 @@
-# 更新日志
+# [Zotero-LSP](https://github.com/zhongyangchuwu/Zotero-LSP) 更新日志
 
-## 1.0.0
+## [1.0.0](https://github.com/zhongyangchuwu/Zotero-LSP/releases/tag/v1.0.0)
 
 首个稳定版，面向 Zotero 11。沿用 `stdio` 和个人库默认配置，不需要 Zotero 插件或 API 密钥。
 
