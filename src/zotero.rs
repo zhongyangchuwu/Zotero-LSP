@@ -1,6 +1,7 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::error::Error;
 use std::io;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -10,10 +11,11 @@ use reqwest::{Client, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 
 use crate::index::{Index, Record};
+use crate::uri::{Library, Link, valid_key};
 
 const SCHEMA: u32 = 1;
 const PAGE_SIZE: usize = 100;
-const ITEMS: &str = "-note";
+const ITEMS: &str = "-annotation";
 const ANNOTATIONS: &str = "annotation";
 // Older desktop releases use sync versions, which miss edits made entirely locally.
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
@@ -24,19 +26,83 @@ type Records = BTreeMap<String, Record>;
 struct Snapshot {
     schema: u32,
     endpoint: String,
-    stamp: Stamp,
-    records: Records,
+    // Keep the original top-level stamp/records readable by personal-only clients.
+    #[serde(flatten)]
+    user: Slice,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    groups: BTreeMap<NonZeroU64, Slice>,
 }
 
-#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Default, Deserialize, Serialize)]
+struct Slice {
+    stamp: Stamp,
+    records: Records,
+    #[serde(skip)]
+    last_full: Option<Instant>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 struct Stamp {
-    version: i64,
+    version: u64,
     server_id: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct Envelope {
+    library: Option<Library>,
     data: Record,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Refresh {
+    Unchanged,
+    VersionOnly,
+    Reindex,
+}
+
+// Stage only new/changed records and removals. Cancellation during any network
+// read must not advance a version without also publishing the matching index.
+struct Update {
+    stamp: Stamp,
+    records: Records,
+    // None denotes a full replacement, including a genuinely empty library.
+    removed: Option<Vec<String>>,
+}
+
+impl Slice {
+    fn apply(&mut self, update: Update) -> Refresh {
+        let mut change = if self.stamp == update.stamp {
+            Refresh::Unchanged
+        } else {
+            Refresh::VersionOnly
+        };
+        self.stamp = update.stamp;
+        if let Some(removed) = update.removed {
+            for key in removed {
+                self.records.remove(&key);
+                change = Refresh::Reindex;
+            }
+            for (key, record) in update.records {
+                if self.records.get(&key) != Some(&record) {
+                    self.records.insert(key, record);
+                    change = Refresh::Reindex;
+                }
+            }
+        } else {
+            self.last_full = Some(Instant::now());
+            if self.records != update.records {
+                self.records = update.records;
+                change = Refresh::Reindex;
+            }
+        }
+        change
+    }
+}
+
+struct Feed<'a> {
+    items: &'a Url,
+    http: &'a Client,
+    library: Library,
 }
 
 pub(crate) struct Source {
@@ -44,11 +110,16 @@ pub(crate) struct Source {
     http: Client,
     cache: Option<PathBuf>,
     snapshot: Option<Snapshot>,
-    last_full: Option<Instant>,
+    // None: personal only. An empty set opts into discovery.
+    groups: Option<BTreeSet<NonZeroU64>>,
 }
 
 impl Source {
-    pub(crate) async fn new(endpoint: Url, cache: Option<PathBuf>) -> Result<Self> {
+    pub(crate) async fn new(
+        endpoint: Url,
+        cache: Option<PathBuf>,
+        groups: Option<Vec<NonZeroU64>>,
+    ) -> Result<Self> {
         if !matches!(endpoint.scheme(), "http" | "https")
             || endpoint.host().is_none()
             || !endpoint.username().is_empty()
@@ -65,7 +136,19 @@ impl Source {
         let snapshot = match &cache {
             Some(path) => match tokio::fs::read(path).await {
                 Ok(bytes) => match serde_json::from_slice::<Snapshot>(&bytes) {
-                    Ok(s) if s.schema == SCHEMA && s.endpoint == items.as_str() => Some(s),
+                    Ok(mut s) if s.schema == SCHEMA && s.endpoint == items.as_str() => {
+                        // Older snapshots could contain group envelopes in the user feed.
+                        s.user
+                            .records
+                            .retain(|key, r| r.library == Library::User && *key == r.key);
+                        s.groups.retain(|id, slice| {
+                            slice.stamp.server_id == s.user.stamp.server_id
+                                && slice.records.iter().all(|(key, r)| {
+                                    r.library == Library::Group { id: *id } && *key == r.key
+                                })
+                        });
+                        Some(s)
+                    }
                     Ok(_) => None,
                     Err(err) => {
                         eprintln!("zotero-lsp: cannot read snapshot: {err}");
@@ -83,6 +166,7 @@ impl Source {
         let http = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(5))
             .build()?;
         Ok(Self {
@@ -90,118 +174,234 @@ impl Source {
             http,
             cache,
             snapshot,
-            last_full: None,
+            groups: groups.map(|ids| ids.into_iter().collect()),
         })
     }
 
-    pub(crate) fn cached_index(&self) -> Option<Arc<Index>> {
-        self.snapshot
-            .as_ref()
-            .map(|s| Arc::new(Index::new(s.records.values())))
+    pub(crate) fn configure_groups(&mut self, options: &serde_json::Value) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Options {
+            #[serde(alias = "includeGroups")]
+            include_groups: Option<bool>,
+            #[serde(alias = "groupIds")]
+            group_ids: Option<BTreeSet<NonZeroU64>>,
+        }
+        let Options {
+            include_groups,
+            group_ids,
+        } = Options::deserialize(options)?;
+        let enabled = include_groups.unwrap_or_else(|| {
+            self.groups.is_some() || group_ids.as_ref().is_some_and(|ids| !ids.is_empty())
+        });
+        self.groups = enabled.then(|| group_ids.or_else(|| self.groups.take()).unwrap_or_default());
+        Ok(())
     }
 
-    pub(crate) async fn refresh(
-        &mut self,
-        requested: Option<Instant>,
-    ) -> Result<Option<Arc<Index>>> {
-        // A refresh requested while another full sync was in flight can use its result.
-        if requested.is_some_and(|asked| self.last_full.is_some_and(|completed| completed >= asked))
-        {
-            return Ok(None);
-        }
-        let since = self
-            .snapshot
-            .as_ref()
-            .map(|s| s.stamp.version)
-            .filter(|v| *v > 0);
-        let full = requested.is_some()
-            || since.is_none()
-            || self
-                .last_full
-                .is_none_or(|t| t.elapsed() >= RECONCILE_INTERVAL);
-        let (stamp, records) = self.fetch_records(if full { None } else { since }).await?;
-        if full {
-            return Ok(self.install_full(stamp, records).await);
-        }
-        let old = self.snapshot.as_ref().expect("delta requires a snapshot");
-        if old.stamp.server_id != stamp.server_id || old.stamp.version > stamp.version {
-            let (stamp, records) = self.fetch_records(None).await?;
-            return Ok(self.install_full(stamp, records).await);
-        }
+    pub(crate) fn cached_index(&self) -> Option<Arc<Index>> {
+        let snapshot = self.snapshot.as_ref()?;
+        let groups = snapshot.groups.iter().filter(|(id, _)| {
+            self.groups
+                .as_ref()
+                .is_some_and(|ids| ids.is_empty() || ids.contains(id))
+        });
+        Some(Arc::new(Index::new(
+            snapshot
+                .user
+                .records
+                .values()
+                .chain(groups.flat_map(|(_, s)| s.records.values())),
+        )))
+    }
 
-        if stamp == old.stamp && records.is_empty() {
-            return Ok(None);
+    async fn discover(&self, stamp: &Stamp) -> Result<BTreeSet<NonZeroU64>> {
+        #[derive(Deserialize)]
+        struct Group {
+            id: NonZeroU64,
         }
-        // The desktop API does not expose /deleted. Fetch keys, not full records,
-        // so hard deletions and trashed items are dropped on the same version.
-        let items = self.fetch_keys(ITEMS, &stamp).await?;
-        let annotations = self.fetch_keys(ANNOTATIONS, &stamp).await?;
-        let keys: HashSet<_> = items
-            .lines()
-            .chain(annotations.lines())
-            .filter(|line| !line.is_empty())
-            .collect();
-        if records.keys().any(|key| !keys.contains(key.as_str()))
-            || keys
-                .iter()
-                .any(|key| !records.contains_key(*key) && !old.records.contains_key(*key))
-        {
-            let (stamp, records) = self.fetch_records(None).await?;
-            return Ok(self.install_full(stamp, records).await);
+        let url = self.items.join("groups")?;
+        let mut ids = BTreeSet::new();
+        let mut expected = None;
+        loop {
+            let response = self
+                .http
+                .get(url.clone())
+                .query(&[("limit", PAGE_SIZE), ("start", ids.len())])
+                .send()
+                .await?;
+            if !response.status().is_success() || server_id(&response)? != stamp.server_id {
+                return Err(format!("invalid group list response ({})", response.status()).into());
+            }
+            // The group list has no Last-Modified-Version in Zotero 11.
+            let total = header_number::<usize>(&response, "Total-Results")?;
+            let page: Vec<Group> = response.json().await?;
+            if expected.is_some_and(|n| n != total)
+                || ids.len() + page.len() > total
+                || (page.is_empty() && ids.len() < total)
+                || page.into_iter().any(|group| !ids.insert(group.id))
+            {
+                return Err("inconsistent Zotero group pagination".into());
+            }
+            if ids.len() == total {
+                return Ok(ids);
+            }
+            expected = Some(total);
         }
-        let snapshot = self.snapshot.as_mut().expect("delta requires a snapshot");
-        let mut changed = snapshot.records.len() != keys.len();
-        snapshot
-            .records
-            .retain(|key, _| keys.contains(key.as_str()));
-        for (key, record) in records {
-            if snapshot.records.get(&key) != Some(&record) {
-                snapshot.records.insert(key, record);
-                changed = true;
+    }
+
+    pub(crate) async fn refresh(&mut self, requested: Option<Instant>) -> Result<Refresh> {
+        let old = self.snapshot.as_ref();
+        let user = Feed {
+            items: &self.items,
+            http: &self.http,
+            library: Library::User,
+        }
+        .fetch(old.map(|s| &s.user), requested)
+        .await?;
+        let same_server = old.filter(|s| s.user.stamp.server_id == user.stamp.server_id);
+        let discovered = if self.groups.as_ref().is_some_and(BTreeSet::is_empty) {
+            match self.discover(&user.stamp).await {
+                Ok(ids) => Some(ids),
+                Err(err) => {
+                    eprintln!("zotero-lsp: group discovery failed: {err}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mut updates = Vec::new();
+        if let Some(ids) = discovered.as_ref().or(self.groups.as_ref()) {
+            for &id in ids {
+                let items = self.items.join(&format!("/api/groups/{id}/items"))?;
+                let feed = Feed {
+                    items: &items,
+                    http: &self.http,
+                    library: Library::Group { id },
+                };
+                let previous = same_server.and_then(|s| s.groups.get(&id));
+                match feed.fetch(previous, requested).await {
+                    Ok(update) if update.stamp.server_id == user.stamp.server_id => {
+                        updates.push((id, update));
+                    }
+                    Ok(_) => eprintln!("zotero-lsp: server changed while syncing group {id}"),
+                    Err(err) => eprintln!("zotero-lsp: group {id} sync failed: {err}"),
+                }
             }
         }
-        snapshot.stamp = stamp;
-        Ok(self.persist(changed).await)
-    }
 
-    async fn install_full(
-        &mut self,
-        stamp: Stamp,
-        records: BTreeMap<String, Record>,
-    ) -> Option<Arc<Index>> {
-        let changed = self.snapshot.as_ref().is_none_or(|s| s.records != records);
-        let save = changed || self.snapshot.as_ref().is_none_or(|s| s.stamp != stamp);
-        self.last_full = Some(Instant::now());
-        if save {
+        let mut change = if same_server.is_some() {
+            Refresh::Unchanged
+        } else {
             self.snapshot = Some(Snapshot {
                 schema: SCHEMA,
                 endpoint: self.items.to_string(),
-                stamp,
-                records,
+                user: Slice::default(),
+                groups: BTreeMap::new(),
             });
-            return self.persist(changed).await;
+            Refresh::Reindex
+        };
+        let snapshot = self.snapshot.as_mut().expect("installed personal snapshot");
+        change = change.max(snapshot.user.apply(user));
+        if let Some(ids) = discovered {
+            let before = snapshot.groups.len();
+            snapshot.groups.retain(|id, _| ids.contains(id));
+            if snapshot.groups.len() != before {
+                change = Refresh::Reindex;
+            }
         }
-        None
+        for (id, update) in updates {
+            let slice = snapshot.groups.entry(id).or_insert_with(|| {
+                change = Refresh::Reindex;
+                Slice::default()
+            });
+            change = change.max(slice.apply(update));
+        }
+        Ok(change)
     }
 
-    async fn persist(&self, changed: bool) -> Option<Arc<Index>> {
+    pub(crate) fn persist(&self) {
         if let (Some(path), Some(snapshot)) = (&self.cache, &self.snapshot) {
             match serde_json::to_vec(snapshot) {
                 Ok(data) => {
-                    let path = path.clone();
-                    match tokio::task::spawn_blocking(move || write_snapshot(&path, &data)).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) => eprintln!("zotero-lsp: cannot save snapshot: {err}"),
-                        Err(err) => eprintln!("zotero-lsp: snapshot writer failed: {err}"),
+                    if let Err(err) = write_snapshot(path, &data) {
+                        eprintln!("zotero-lsp: cannot save snapshot: {err}");
                     }
                 }
                 Err(err) => eprintln!("zotero-lsp: cannot encode snapshot: {err}"),
             }
         }
-        changed.then(|| self.cached_index()).flatten()
+    }
+}
+
+impl Feed<'_> {
+    async fn full(&self) -> Result<Update> {
+        let (stamp, records) = self.fetch_records(None).await?;
+        Ok(Update {
+            stamp,
+            records,
+            removed: None,
+        })
     }
 
-    async fn get<T: Serialize + ?Sized>(&self, query: &T, after: Option<i64>) -> Result<Response> {
+    async fn fetch(&self, old: Option<&Slice>, requested: Option<Instant>) -> Result<Update> {
+        let Some(old) = old else {
+            return self.full().await;
+        };
+        if requested.is_some_and(|asked| old.last_full.is_some_and(|done| done >= asked)) {
+            return Ok(Update {
+                stamp: old.stamp.clone(),
+                records: Records::new(),
+                removed: Some(Vec::new()),
+            });
+        }
+        if requested.is_some()
+            || old.stamp.version == 0
+            || old
+                .last_full
+                .is_none_or(|t| t.elapsed() >= RECONCILE_INTERVAL)
+        {
+            return self.full().await;
+        }
+        let (stamp, records) = self.fetch_records(Some(old.stamp.version)).await?;
+        if old.stamp.server_id != stamp.server_id || old.stamp.version > stamp.version {
+            return self.full().await;
+        }
+        let mut removed = Vec::new();
+        if stamp != old.stamp || !records.is_empty() {
+            let items = self.fetch_keys(ITEMS, &stamp).await?;
+            let annotations = self.fetch_keys(ANNOTATIONS, &stamp).await?;
+            let mut keys = HashSet::new();
+            for key in items
+                .lines()
+                .chain(annotations.lines())
+                .filter(|s| !s.is_empty())
+            {
+                if !valid_key(key) || !keys.insert(key) {
+                    return Err("invalid or duplicate Zotero key during reconciliation".into());
+                }
+            }
+            if records.keys().any(|key| !keys.contains(key.as_str()))
+                || keys
+                    .iter()
+                    .any(|key| !records.contains_key(*key) && !old.records.contains_key(*key))
+            {
+                return self.full().await;
+            }
+            removed.extend(
+                old.records
+                    .keys()
+                    .filter(|key| !keys.contains(key.as_str()))
+                    .cloned(),
+            );
+        }
+        Ok(Update {
+            stamp,
+            records,
+            removed: Some(removed),
+        })
+    }
+
+    async fn get<T: Serialize + ?Sized>(&self, query: &T, after: Option<u64>) -> Result<Response> {
         let mut request = self.http.get(self.items.clone()).query(query);
         if let Some(version) = after {
             request = request.header("If-Modified-Since-Version", version);
@@ -216,23 +416,48 @@ impl Source {
     }
 
     async fn fetch_keys(&self, item_type: &str, stamp: &Stamp) -> Result<String> {
-        let response = self
-            .get(&[("format", "keys"), ("itemType", item_type)], None)
-            .await?;
-        if response_stamp(&response)? != *stamp {
-            return Err("Zotero library changed during reconciliation".into());
+        // Zotero normally returns *all* keys without a limit. Also handle a
+        // server-imposed page cap, without treating a short page as deletions.
+        let mut start = 0;
+        let mut expected = None;
+        let mut keys = String::new();
+        loop {
+            let response = self
+                .get(
+                    &[
+                        ("format", "keys"),
+                        ("itemType", item_type),
+                        ("start", &start.to_string()),
+                    ],
+                    None,
+                )
+                .await?;
+            let total = header_number::<usize>(&response, "Total-Results")?;
+            if response_stamp(&response)? != *stamp || expected.is_some_and(|n| n != total) {
+                return Err("Zotero library changed during reconciliation".into());
+            }
+            let page = response.text().await?;
+            let count = page.lines().filter(|s| !s.is_empty()).count();
+            if count > total - start || (count == 0 && start < total) {
+                return Err("invalid Zotero item key count".into());
+            }
+            if start == 0 {
+                keys = page;
+            } else {
+                keys.push('\n');
+                keys.push_str(&page);
+            }
+            start += count;
+            if start == total {
+                return Ok(keys);
+            }
+            expected = Some(total);
         }
-        let count = header_number::<usize>(&response, "Total-Results")?;
-        let body = response.text().await?;
-        if body.lines().filter(|line| !line.is_empty()).count() != count {
-            return Err("invalid Zotero item key count".into());
-        }
-        Ok(body)
     }
 
-    async fn fetch_records(&self, since: Option<i64>) -> Result<(Stamp, Records)> {
-        // The primary Zotero Desktop feed omits annotations, but its version and
-        // conditional response still apply to the entire library.
+    async fn fetch_records(&self, since: Option<u64>) -> Result<(Stamp, Records)> {
+        // Request notes with the primary feed. Only their parent/key metadata
+        // is modeled, not note bodies. Annotations need an explicit query.
         let (stamp, items) = self.fetch_feed(ITEMS, since, true).await?;
         let Some(mut items) = items else {
             return Ok((stamp, Records::new()));
@@ -248,7 +473,7 @@ impl Source {
     async fn fetch_feed(
         &self,
         item_type: &str,
-        since: Option<i64>,
+        since: Option<u64>,
         conditional: bool,
     ) -> Result<(Stamp, Option<Records>)> {
         let mut records = BTreeMap::new();
@@ -276,6 +501,9 @@ impl Source {
             let response = self.get(&query, after).await?;
             let stamp = response_stamp(&response)?;
             if response.status() == StatusCode::NOT_MODIFIED {
+                if since.is_none_or(|version| stamp.version > version) {
+                    return Err("inconsistent Zotero conditional response".into());
+                }
                 // The caller still checks the server ID and version for a reset.
                 return Ok((stamp, None));
             }
@@ -290,7 +518,14 @@ impl Source {
             if records.len() + page.len() > total || (page.is_empty() && records.len() < total) {
                 return Err("invalid Zotero item pagination".into());
             }
-            for Envelope { data } in page {
+            for Envelope { library, mut data } in page {
+                if !valid_key(&data.key) || data.item_type.is_empty() {
+                    return Err("invalid Zotero item data".into());
+                }
+                if library.is_some_and(|scope| scope != self.library) {
+                    return Err("Zotero item belongs to another library".into());
+                }
+                data.library = self.library;
                 if records.insert(data.key.clone(), data).is_some() {
                     return Err("duplicate Zotero item in paginated response".into());
                 }
@@ -312,14 +547,18 @@ fn header_number<T: std::str::FromStr>(response: &Response, name: &str) -> Resul
         .ok_or_else(|| format!("Zotero Local API returned no valid {name} header").into())
 }
 
+fn server_id(response: &Response) -> Result<Option<String>> {
+    Ok(response
+        .headers()
+        .get("Zotero-Server-ID")
+        .map(|v| v.to_str().map(str::to_owned))
+        .transpose()?)
+}
+
 fn response_stamp(response: &Response) -> Result<Stamp> {
     Ok(Stamp {
         version: header_number(response, "Last-Modified-Version")?,
-        server_id: response
-            .headers()
-            .get("Zotero-Server-ID")
-            .map(|v| v.to_str().map(str::to_owned))
-            .transpose()?,
+        server_id: server_id(response)?,
     })
 }
 
@@ -352,12 +591,7 @@ async fn launch(command: Command) -> Result<()> {
 }
 
 pub(crate) async fn open_uri(uri: &str) -> Result<()> {
-    // The index validates item keys and the supported personal library URI forms.
-    if !uri.starts_with("zotero://")
-        || !uri
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b":/?&=._-".contains(&c))
-    {
+    if Link::parse(uri).is_none() {
         return Err("refusing to open an invalid Zotero URI".into());
     }
     if cfg!(windows)

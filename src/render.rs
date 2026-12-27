@@ -1,3 +1,5 @@
+use std::fmt::Write;
+
 use crate::index::{Annotation, Item};
 use crate::parser::Syntax;
 
@@ -33,7 +35,15 @@ fn field(output: &mut String, label: &str, value: &str) {
     }
 }
 
-pub(crate) fn hover(item: &Item, annotation: Option<&Annotation>) -> String {
+fn excerpt(text: &str, limit: usize) -> String {
+    if let Some((end, _)) = text.char_indices().nth(limit) {
+        format!("{}…", inline(&text[..end]))
+    } else {
+        inline(text)
+    }
+}
+
+pub(crate) fn hover(item: &Item, annotation: Option<&Annotation>, pdf: Option<&str>) -> String {
     let mut output = String::new();
     if !item.title.trim().is_empty() {
         output.push_str(&format!("**{}**\n\n", inline(&item.title)));
@@ -44,19 +54,32 @@ pub(crate) fn hover(item: &Item, annotation: Option<&Annotation>) -> String {
     if !item.tags.is_empty() {
         field(&mut output, "Tags", &item.tags.join(", "));
     }
-    for (key, value) in &item.properties {
-        if !value.trim().is_empty() {
-            output.push_str(&format!("**{}:** {}\n\n", inline(key), inline(value)));
+    const MAX_PROPERTIES: usize = 6;
+    for (i, (key, value)) in item.properties.iter().take(MAX_PROPERTIES).enumerate() {
+        if i > 0 {
+            output.push_str(" · ");
         }
+        write!(output, "**{}:** {}", excerpt(key, 48), excerpt(value, 120)).unwrap();
+    }
+    if item.properties.len() > MAX_PROPERTIES {
+        write!(output, " · +{}", item.properties.len() - MAX_PROPERTIES).unwrap();
+    }
+    if !item.properties.is_empty() {
+        output.push_str("\n\n");
     }
     if !item.abstract_note.trim().is_empty() {
-        let mut chars = item.abstract_note.chars();
-        let excerpt: String = chars.by_ref().take(600).collect();
-        let suffix = if chars.next().is_some() { "…" } else { "" };
-        output.push_str(&format!("{}{}\n\n", inline(&excerpt), suffix));
+        output.push_str(&excerpt(&item.abstract_note, 200));
+        output.push_str("\n\n");
     }
+    write!(
+        output,
+        "**Notes:** {} · **Annotations:** {}\n\n",
+        item.note_count,
+        item.annotations.len()
+    )
+    .unwrap();
     output.push_str(&format!("[View in Zotero]({})", item.select_uri()));
-    if let Some(uri) = item.pdf_uri() {
+    if let Some(uri) = pdf {
         output.push_str(&format!(" · [Open PDF]({uri})"));
     }
     if let Some(annotation) = annotation {
@@ -90,18 +113,11 @@ pub(crate) fn annotation(annotation: &Annotation) -> String {
     } else {
         format!("Page {}", inline(&annotation.page_label))
     };
-    if let Some(uri) = annotation.pdf_uri() {
-        if !output.is_empty() {
-            output.push_str(">\n");
-        }
-        output.push_str(&format!("> [{label}]({uri})\n"));
-    } else if !annotation.page_label.trim().is_empty() {
-        if !output.is_empty() {
-            output.push_str(">\n");
-        }
-        output.push_str(&format!("> {label}\n"));
+    if !output.is_empty() {
+        output.push_str(">\n");
     }
-    output.trim_end().to_owned()
+    write!(output, "> [{label}]({})", annotation.pdf_uri()).unwrap();
+    output
 }
 
 pub(crate) fn annotations(annotations: &[Annotation]) -> String {
@@ -178,24 +194,17 @@ pub(crate) fn annotation_edit(annotations: &[Annotation], syntax: Syntax) -> Str
         } else {
             format!("Page {}", escape(&annotation.page_label))
         };
-        if let Some(uri) = annotation.pdf_uri() {
-            parts.push(match syntax {
-                Syntax::Latex => format!("{label}: \\texttt{{{}}}", latex_text(&uri)),
-                Syntax::Typst => format!("#link(\"{uri}\")[{label}]"),
-                Syntax::Markdown => unreachable!(),
-            });
-        } else if !annotation.page_label.trim().is_empty() {
-            parts.push(label);
-        }
-        if !parts.is_empty() {
-            blocks.push(match syntax {
-                Syntax::Latex => {
-                    format!("\\begin{{quote}}\n{}\n\\end{{quote}}", parts.join("\n\n"))
-                }
-                Syntax::Typst => format!("#quote(block: true)[\n{}\n]", parts.join("\n\n")),
-                Syntax::Markdown => unreachable!(),
-            });
-        }
+        let uri = annotation.pdf_uri();
+        parts.push(match syntax {
+            Syntax::Latex => format!("{label}: \\texttt{{{}}}", latex_text(&uri)),
+            Syntax::Typst => format!("#link(\"{uri}\")[{label}]"),
+            Syntax::Markdown => unreachable!(),
+        });
+        blocks.push(match syntax {
+            Syntax::Latex => format!("\\begin{{quote}}\n{}\n\\end{{quote}}", parts.join("\n\n")),
+            Syntax::Typst => format!("#quote(block: true)[\n{}\n]", parts.join("\n\n")),
+            Syntax::Markdown => unreachable!(),
+        });
     }
     blocks.join("\n\n")
 }
@@ -214,7 +223,8 @@ mod tests {
         ].into_iter().map(|v| serde_json::from_value(v).unwrap()).collect();
         let index = Index::new(&records);
         let item = index.find("ITEM0001").unwrap();
-        let card = hover(item, Some(&item.annotations[0]));
+        let card = hover(item, Some(&item.annotations[0]), item.pdf_uri().as_deref());
+        assert!(card.contains("**State:** \\*\\*bad\\*\\*"));
         assert!(!card.contains("<img"));
         assert!(!card.contains("<script>"));
         assert!(!card.contains("[unsafe](command:evil)"));
@@ -238,6 +248,29 @@ mod tests {
         assert_eq!(
             annotation_edit(&item.annotations, Syntax::Markdown),
             annotation(&item.annotations[0])
+        );
+    }
+
+    #[test]
+    fn bounds_property_previews_and_links_without_guessing_printed_pages() {
+        let extra = format!(
+            "简评: {}\nA: 1\nB: 2\nC: 3\nD: 4\nE: 5\nF: omitted",
+            "好".repeat(150)
+        );
+        let records: Vec<Record> = [
+            json!({"key":"PAPER001","itemType":"book","extra":extra}),
+            json!({"key":"PDF00001","itemType":"attachment","parentItem":"PAPER001","contentType":"application/pdf"}),
+            json!({"key":"ANNO0001","itemType":"annotation","parentItem":"PDF00001","annotationPageLabel":"55","annotationPosition":"broken"}),
+        ].into_iter().map(|v| serde_json::from_value(v).unwrap()).collect();
+        let index = Index::new(&records);
+        let item = index.find("PAPER001").unwrap();
+        let card = hover(item, Some(&item.annotations[0]), item.pdf_uri().as_deref());
+        assert!(card.contains('…') && card.contains(" · +1"));
+        assert!(!card.contains("omitted"));
+        assert!(
+            card.contains(
+                "[Page 55](zotero://open-pdf/library/items/PDF00001?annotation=ANNO0001)"
+            )
         );
     }
 }

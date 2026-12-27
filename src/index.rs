@@ -1,25 +1,31 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroU64;
 
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32String};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::extra::Extra;
+use crate::uri::{Library, Link, Target, valid_key};
+
 /// The `data` object in a Zotero Local API item, also used in the cache.
 #[derive(Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Record {
+    pub library: Library,
     pub key: String,
     pub version: i64,
     pub item_type: String,
     pub title: String,
     pub citation_key: String,
-    pub extra: String,
+    pub extra: Value,
     pub creators: Vec<Value>,
     pub date: String,
     pub publication_title: String,
     pub journal_abbreviation: String,
     pub proceedings_title: String,
+    pub conference_name: String,
     pub book_title: String,
     pub university: String,
     pub publisher: String,
@@ -38,6 +44,7 @@ pub(crate) struct Record {
 }
 
 pub(crate) struct Item {
+    pub(crate) library: Library,
     pub(crate) key: String,
     pub(crate) citekey: String,
     pub(crate) title: String,
@@ -45,6 +52,7 @@ pub(crate) struct Item {
     pub(crate) year: String,
     pub(crate) filter_text: String,
     pub(crate) annotations: Vec<Annotation>,
+    pub(crate) note_count: usize,
     pub(crate) source: String,
     pub(crate) tags: Vec<String>,
     pub(crate) properties: Vec<(String, String)>,
@@ -55,48 +63,65 @@ pub(crate) struct Item {
 
 impl Item {
     pub(crate) fn select_uri(&self) -> String {
-        format!("zotero://select/library/items/{}", self.key)
+        Link {
+            library: self.library,
+            key: &self.key,
+            target: Target::Select,
+        }
+        .to_string()
     }
 
     pub(crate) fn pdf_uri(&self) -> Option<String> {
-        self.pdf_key
-            .as_ref()
-            .map(|key| format!("zotero://open-pdf/library/items/{key}"))
+        Some(
+            Link {
+                library: self.library,
+                key: self.pdf_key.as_deref()?,
+                target: Target::Pdf {
+                    page: None,
+                    annotation: None,
+                },
+            }
+            .to_string(),
+        )
     }
 }
 
 pub(crate) struct Annotation {
+    library: Library,
     pub(crate) key: String,
     pub(crate) text: String,
     pub(crate) comment: String,
     pub(crate) page_label: String,
     pdf_key: String,
-    page: Option<u64>,
+    page: Option<NonZeroU64>,
     sort_index: String,
     search_text: Utf32String,
 }
 
 impl Annotation {
-    pub(crate) fn pdf_uri(&self) -> Option<String> {
-        let page = self.page?;
-        Some(format!(
-            "zotero://open-pdf/library/items/{}?page={page}&annotation={}",
-            self.pdf_key, self.key
-        ))
+    pub(crate) fn pdf_uri(&self) -> String {
+        Link {
+            library: self.library,
+            key: &self.pdf_key,
+            target: Target::Pdf {
+                page: self.page,
+                annotation: Some(&self.key),
+            },
+        }
+        .to_string()
     }
 }
 
 pub(crate) struct Index {
     items: Vec<Item>,
-    keys: HashMap<String, usize>,
-    attachments: HashMap<String, usize>,
+    libraries: BTreeMap<Library, LibraryIndex>,
 }
 
-fn valid_key(key: &str) -> bool {
-    key.len() == 8
-        && key
-            .bytes()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+#[derive(Default)]
+struct LibraryIndex {
+    items: HashMap<String, usize>,
+    citekeys: HashMap<String, usize>,
+    attachments: HashMap<String, usize>,
 }
 
 fn is_deleted(record: &Record) -> bool {
@@ -107,7 +132,7 @@ fn parent(record: &Record) -> Option<&str> {
     record.parent_item.as_str().filter(|key| valid_key(key))
 }
 
-fn physical_page(position: &Value) -> Option<u64> {
+fn physical_page(position: &Value) -> Option<NonZeroU64> {
     let parsed;
     let value = if let Some(json) = position.as_str() {
         parsed = serde_json::from_str::<Value>(json).ok()?;
@@ -115,7 +140,7 @@ fn physical_page(position: &Value) -> Option<u64> {
     } else {
         position
     };
-    value.get("pageIndex")?.as_u64()?.checked_add(1)
+    NonZeroU64::new(value.get("pageIndex")?.as_u64()?.checked_add(1)?)
 }
 
 fn author_string(creators: &[Value]) -> String {
@@ -159,17 +184,6 @@ fn year(date: &str) -> String {
         .unwrap_or_default()
 }
 
-fn extra_properties(extra: &str) -> Vec<(String, String)> {
-    extra
-        .lines()
-        .filter_map(|line| {
-            let (key, value) = line.split_once(':')?;
-            let (key, value) = (key.trim(), value.trim());
-            (!key.is_empty() && !value.is_empty()).then(|| (key.to_owned(), value.to_owned()))
-        })
-        .collect()
-}
-
 fn pattern(query: &str) -> Pattern {
     Pattern::new(
         query.trim(),
@@ -192,15 +206,10 @@ impl Index {
                     && !r.item_type.is_empty()
             })
             .map(|r| {
-                let properties = extra_properties(&r.extra);
-                let citekey = if !r.citation_key.trim().is_empty() {
-                    r.citation_key.trim()
-                } else {
-                    properties
-                        .iter()
-                        .find(|(key, _)| key.eq_ignore_ascii_case("citation key"))
-                        .map(|(_, value)| value.as_str())
-                        .unwrap_or(&r.key)
+                let extra = Extra::parse(r.extra.as_str().unwrap_or_default());
+                let citekey = match r.citation_key.trim() {
+                    "" => extra.citation_key.unwrap_or(&r.key),
+                    key => key,
                 }
                 .to_owned();
                 let authors = author_string(&r.creators);
@@ -224,6 +233,7 @@ impl Index {
                 let source = [
                     &r.publication_title,
                     &r.proceedings_title,
+                    &r.conference_name,
                     &r.book_title,
                     &r.journal_abbreviation,
                     &r.university,
@@ -234,6 +244,7 @@ impl Index {
                 .cloned()
                 .unwrap_or_default();
                 Item {
+                    library: r.library,
                     key: r.key.clone(),
                     citekey,
                     title: r.title.clone(),
@@ -242,64 +253,67 @@ impl Index {
                     search_text: Utf32String::from(filter_text.as_str()),
                     filter_text,
                     annotations: Vec::new(),
+                    note_count: 0,
                     source,
                     tags,
-                    properties: properties
-                        .into_iter()
-                        .filter(|(key, _)| !key.eq_ignore_ascii_case("citation key"))
-                        .collect(),
+                    properties: extra.properties,
                     abstract_note: r.abstract_note.clone(),
                     pdf_key: None,
                 }
             })
             .collect();
-        items.sort_by(|a, b| a.key.cmp(&b.key));
-        let mut keys = HashMap::new();
+        // A Zotero key identifies a record only within its library. Resolve bare
+        // keys deterministically (personal first), but never use them for joins.
+        items.sort_by(|a, b| (a.library, &a.key).cmp(&(b.library, &b.key)));
+        let mut libraries = BTreeMap::<Library, LibraryIndex>::new();
         for (i, item) in items.iter().enumerate() {
-            keys.insert(item.key.clone(), i);
+            let library = libraries.entry(item.library).or_default();
+            library.items.insert(item.key.clone(), i);
+            if item.key != item.citekey {
+                library.citekeys.entry(item.citekey.clone()).or_insert(i);
+            }
         }
-        // Item keys always win over conflicting citation keys; duplicates are stable.
-        for (i, item) in items.iter().enumerate() {
-            keys.entry(item.citekey.clone()).or_insert(i);
-        }
-        let mut attachments = HashMap::new();
-        let mut pdfs: Vec<_> = records
-            .iter()
-            .filter(|r| {
-                r.item_type == "attachment"
-                    && r.content_type.eq_ignore_ascii_case("application/pdf")
-                    && r.link_mode != "linked_url"
-            })
-            .filter_map(|r| {
-                let parent = parent(r)?;
-                let i = *keys.get(parent)?;
-                (items[i].key == parent).then_some((*r, i))
-            })
-            .collect();
-        pdfs.sort_by(|(a, _), (b, _)| a.key.cmp(&b.key));
-        for (pdf, i) in pdfs {
-            attachments.insert(pdf.key.clone(), i);
-            if items[i].pdf_key.is_none() {
-                items[i].pdf_key = Some(pdf.key.clone());
+        for record in &records {
+            let Some(library) = libraries.get_mut(&record.library) else {
+                continue;
+            };
+            let Some(&i) = parent(record).and_then(|key| library.items.get(key)) else {
+                continue;
+            };
+            match record.item_type.as_str() {
+                "note" => items[i].note_count += 1,
+                "attachment"
+                    if record.content_type.eq_ignore_ascii_case("application/pdf")
+                        && record.link_mode != "linked_url" =>
+                {
+                    library.attachments.insert(record.key.clone(), i);
+                    if items[i]
+                        .pdf_key
+                        .as_ref()
+                        .is_none_or(|key| record.key < *key)
+                    {
+                        items[i].pdf_key = Some(record.key.clone());
+                    }
+                }
+                _ => {}
             }
         }
         for record in records.iter().filter(|r| r.item_type == "annotation") {
             let Some(pdf_key) = parent(record) else {
                 continue;
             };
-            let Some(&i) = attachments.get(pdf_key) else {
+            let Some(&i) = libraries
+                .get(&record.library)
+                .and_then(|lib| lib.attachments.get(pdf_key))
+            else {
                 continue;
             };
-            if record.annotation_text.trim().is_empty()
-                && record.annotation_comment.trim().is_empty()
-            {
-                continue;
-            }
             let search_text = format!(
                 "{} {} {}",
                 record.annotation_text, record.annotation_comment, record.annotation_page_label
             );
             items[i].annotations.push(Annotation {
+                library: record.library,
                 key: record.key.clone(),
                 text: record.annotation_text.clone(),
                 comment: record.annotation_comment.clone(),
@@ -318,39 +332,44 @@ impl Index {
                     .then(a.key.cmp(&b.key))
             });
         }
-        Self {
-            items,
-            keys,
-            attachments,
-        }
+        Self { items, libraries }
+    }
+
+    pub(crate) fn has_library(&self, library: Library) -> bool {
+        library == Library::User || self.libraries.contains_key(&library)
+    }
+
+    fn bare_key(&self, token: &str) -> Option<usize> {
+        self.libraries.values().find_map(|library| {
+            library
+                .items
+                .get(token)
+                .or_else(|| library.citekeys.get(token))
+                .copied()
+        })
     }
 
     pub(crate) fn find(&self, token: &str) -> Option<&Item> {
         if token.starts_with("zotero://") {
-            let uri = ParsedUri::parse(token)?;
-            return match uri {
-                ParsedUri::Select(key) => self
-                    .keys
-                    .get(key)
-                    .filter(|&&i| self.items[i].key == key)
-                    .or_else(|| self.attachments.get(key))
-                    .map(|&i| &self.items[i]),
-                ParsedUri::Pdf {
-                    key,
-                    page: _,
-                    annotation,
-                } => {
-                    let item = self.items.get(*self.attachments.get(key)?)?;
-                    if let Some(annotation) = annotation {
-                        item.annotations
+            let link = Link::parse(token)?;
+            let library = self.libraries.get(&link.library)?;
+            let attachment = library.attachments.get(link.key);
+            let i = match link.target {
+                Target::Select => library.items.get(link.key).or(attachment)?,
+                Target::Pdf { annotation, .. } => {
+                    let i = attachment?;
+                    if let Some(key) = annotation {
+                        self.items[*i]
+                            .annotations
                             .iter()
-                            .find(|a| a.key == annotation && a.pdf_key == key)?;
+                            .find(|a| a.key == key && a.pdf_key == link.key)?;
                     }
-                    Some(item)
+                    i
                 }
             };
+            return Some(&self.items[*i]);
         }
-        self.keys.get(token).map(|&i| &self.items[i])
+        self.bare_key(token).map(|i| &self.items[i])
     }
 
     pub(crate) fn annotation_for_uri<'a>(
@@ -358,16 +377,19 @@ impl Index {
         item: &'a Item,
         uri: &str,
     ) -> Option<&'a Annotation> {
-        let ParsedUri::Pdf {
-            key,
+        let link = Link::parse(uri)?;
+        let Target::Pdf {
             page,
-            annotation: Some(annotation),
-        } = ParsedUri::parse(uri)?
+            annotation: Some(key),
+        } = link.target
         else {
             return None;
         };
         item.annotations.iter().find(|a| {
-            a.key == annotation && a.pdf_key == key && page.is_none_or(|page| a.page == Some(page))
+            a.library == link.library
+                && a.key == key
+                && a.pdf_key == link.key
+                && page.is_none_or(|page| a.page == Some(page))
         })
     }
 
@@ -380,9 +402,12 @@ impl Index {
         let mut matches: Vec<_> = self
             .items
             .iter()
-            .filter_map(|item| {
+            .enumerate()
+            .filter_map(|(i, item)| {
                 pattern
                     .score(item.search_text.slice(..), &mut matcher)
+                    // Never insert a bare citekey that would open a different item.
+                    .filter(|_| self.bare_key(&item.citekey) == Some(i))
                     .map(|score| (item, score))
             })
             .collect();
@@ -393,6 +418,7 @@ impl Index {
                 .cmp(&exact_a)
                 .then(sb.cmp(sa))
                 .then(a.key.cmp(&b.key))
+                .then(a.library.cmp(&b.library))
         });
         matches
             .into_iter()
@@ -431,61 +457,6 @@ impl Index {
     }
 }
 
-enum ParsedUri<'a> {
-    Select(&'a str),
-    Pdf {
-        key: &'a str,
-        page: Option<u64>,
-        annotation: Option<&'a str>,
-    },
-}
-
-impl<'a> ParsedUri<'a> {
-    fn parse(uri: &'a str) -> Option<Self> {
-        if let Some(key) = uri.strip_prefix("zotero://select/library/items/") {
-            return valid_key(key).then_some(Self::Select(key));
-        }
-        let rest = uri.strip_prefix("zotero://open-pdf/library/items/")?;
-        let (key, query) = rest
-            .split_once('?')
-            .map_or((rest, None), |(key, query)| (key, Some(query)));
-        if !valid_key(key) {
-            return None;
-        }
-        let (mut page, mut annotation) = (None, None);
-        if let Some(query) = query {
-            if query.is_empty() {
-                return None;
-            }
-            for parameter in query.split('&') {
-                let (name, value) = parameter.split_once('=')?;
-                match name {
-                    "page"
-                        if page.is_none()
-                            && !value.is_empty()
-                            && value.bytes().all(|b| b.is_ascii_digit()) =>
-                    {
-                        let parsed: u64 = value.parse().ok()?;
-                        if parsed == 0 {
-                            return None;
-                        }
-                        page = Some(parsed);
-                    }
-                    "annotation" if annotation.is_none() && valid_key(value) => {
-                        annotation = Some(value)
-                    }
-                    _ => return None,
-                }
-            }
-        }
-        Some(Self::Pdf {
-            key,
-            page,
-            annotation,
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,7 +490,7 @@ mod tests {
             "zotero://open-pdf/library/items/PDF00001"
         );
         let annotation = &item.annotations[0];
-        let uri = annotation.pdf_uri().unwrap();
+        let uri = annotation.pdf_uri();
         assert_eq!(
             uri,
             "zotero://open-pdf/library/items/PDF00002?page=4&annotation=ANNO0001"
@@ -541,6 +512,70 @@ mod tests {
         );
         assert_eq!(index.search("中文", 1)[0].key, "ITEM0001");
         assert_eq!(index.search_annotations(item, "你好", 1)[0].key, "ANNO0001");
+    }
+
+    #[test]
+    fn scopes_identical_item_attachment_and_annotation_keys_to_their_library() {
+        let mut records = Vec::new();
+        for (library, key) in [
+            (json!({"type":"group","id":36}), "group"),
+            (json!({"type":"user","id":55}), "personal"),
+        ] {
+            records.extend([
+                record(json!({"library":library, "key":"PAPER001","itemType":"book","citationKey":key})),
+                record(json!({"library":library, "key":"PDF00001","itemType":"attachment","parentItem":"PAPER001","contentType":"application/pdf"})),
+                record(json!({"library":library, "key":"ANNO0001","itemType":"annotation","parentItem":"PDF00001","annotationText":key,"annotationPosition":{"pageIndex":0}})),
+            ]);
+        }
+        records.extend([
+            record(json!({"library":{"type":"group","id":36},"key":"NOTE0001","itemType":"note","parentItem":"PAPER001"})),
+            record(json!({"key":"NOTE0002","itemType":"note","parentItem":"PAPER001","deleted":1})),
+        ]);
+        let index = Index::new(&records);
+        assert_eq!(index.find("PAPER001").unwrap().citekey, "personal");
+        assert_eq!(index.find("personal").unwrap().note_count, 0);
+        let group = index
+            .find("zotero://select/groups/36/items/PAPER001")
+            .unwrap();
+        assert_eq!(group.citekey, "group");
+        assert_eq!(group.note_count, 1);
+        assert_eq!(group.annotations.len(), 1);
+        assert_eq!(group.annotations[0].text, "group");
+        let link = group.annotations[0].pdf_uri();
+        assert_eq!(
+            link,
+            "zotero://open-pdf/groups/36/items/PDF00001?page=1&annotation=ANNO0001"
+        );
+        assert_eq!(index.find(&link).unwrap().citekey, "group");
+        assert!(
+            index
+                .find("zotero://open-pdf/groups/37/items/PDF00001?page=1")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn missing_or_non_text_extra_does_not_break_native_keys_or_search() {
+        for value in [
+            Value::Null,
+            json!([]),
+            json!({"Stage": "Done"}),
+            json!("not structured"),
+        ] {
+            let record = record(
+                json!({"key":"PAPER001","itemType":"conferencePaper","extra":value,
+                "title":"Shared Memory", "date":"2024", "creators":[{"name":"Grace Hopper"}],
+                "tags":[{"tag":"Systems"}], "conferenceName":"USENIX"}),
+            );
+            let index = Index::new([&record]);
+            let item = index.find("PAPER001").unwrap();
+            assert_eq!(item.source, "USENIX");
+            assert!(item.properties.is_empty());
+            assert_eq!(
+                index.search("systems 2024 grace memory", 1)[0].citekey,
+                "PAPER001"
+            );
+        }
     }
 
     #[test]

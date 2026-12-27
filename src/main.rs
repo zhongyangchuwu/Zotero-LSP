@@ -1,9 +1,13 @@
+mod bibliography;
+mod extra;
 mod index;
 mod parser;
 mod render;
 mod server;
+mod uri;
 mod zotero;
 
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -28,22 +32,22 @@ struct Args {
     /// Seconds between background refreshes (zero disables polling)
     #[arg(long, default_value_t = 8)]
     refresh_seconds: u64,
+    /// Discover and sync group libraries in addition to the personal library
+    #[arg(long)]
+    include_groups: bool,
+    /// Sync only these groups (comma-separated or repeated); implies --include-groups
+    #[arg(long, value_delimiter = ',', value_name = "ID,...")]
+    group_ids: Vec<NonZeroU64>,
 }
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
-    // Clap normally prints help and version to stdout. Keep stdout reserved for LSP.
-    let args = match Args::try_parse() {
-        Ok(args) => args,
-        Err(err) => {
-            eprint!("{err}");
-            return std::process::ExitCode::from(err.exit_code() as u8);
-        }
-    };
+    let args = Args::parse();
     let cache = args
         .cache
         .or_else(|| BaseDirs::new().map(|dirs| dirs.cache_dir().join("zotero-lsp/index.json")));
-    let source = match zotero::Source::new(args.endpoint, cache).await {
+    let groups = (args.include_groups || !args.group_ids.is_empty()).then_some(args.group_ids);
+    let source = match zotero::Source::new(args.endpoint, cache, groups).await {
         Ok(source) => source,
         Err(err) => {
             eprintln!("zotero-lsp: {err}");

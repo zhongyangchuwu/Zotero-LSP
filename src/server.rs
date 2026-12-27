@@ -1,5 +1,7 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range as Bytes;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -12,12 +14,14 @@ use tower_lsp_server::{Client, LanguageServer};
 
 use crate::index::Index;
 use crate::parser::{self, Citation, CitationKind, Syntax};
-use crate::{render, zotero};
+use crate::uri::{Link, Target};
+use crate::{bibliography, render, zotero};
 
 const OPEN_ITEM: &str = "zotero.openItem";
 const OPEN_PDF: &str = "zotero.openPdf";
 const REFRESH: &str = "zotero.refresh";
-const PDF_URI_PREFIX: &str = "zotero://open-pdf/library/items/";
+const OPEN_KIND: CodeActionKind = CodeActionKind::new("zotero.open");
+const INSERT_KIND: CodeActionKind = CodeActionKind::new("zotero.insertAnnotation");
 const INITIAL_RETRY: Duration = Duration::from_secs(16);
 const MAX_RETRY: Duration = Duration::from_secs(60);
 const COMPLETION_LIMIT: usize = 100;
@@ -27,15 +31,17 @@ pub(crate) struct Backend {
     interval: Duration,
     polling: OnceLock<JoinHandle<()>>,
     versioned_edits: OnceLock<bool>,
+    literal_actions: OnceLock<bool>,
 }
 
 struct Shared {
     client: Client,
     documents: RwLock<HashMap<Uri, Arc<Document>>>,
     index: RwLock<Option<Arc<Index>>>,
-    source: Mutex<RefreshState>,
+    source: Arc<Mutex<RefreshState>>,
     wake: Notify,
     publishing: Mutex<()>,
+    diagnostics_enabled: AtomicBool,
 }
 
 struct RefreshState {
@@ -48,6 +54,7 @@ struct Document {
     text: String,
     version: i32,
     lines: Vec<usize>,
+    citations: Vec<Citation>,
 }
 
 impl Document {
@@ -56,6 +63,7 @@ impl Document {
             .chain(text.match_indices('\n').map(|(i, _)| i + 1))
             .collect();
         Self {
+            citations: parser::citations(&text, syntax),
             syntax,
             text,
             version,
@@ -98,12 +106,42 @@ impl Document {
         Range::new(self.position(span.start), self.position(span.end))
     }
 
-    fn at(&self, selection: Bytes<usize>) -> Option<Citation<'_>> {
-        parser::citations(&self.text, self.syntax)
-            .into_iter()
-            .find(|citation| {
-                citation.span.start <= selection.end && selection.start <= citation.span.end
+    fn token(&self, cite: &Citation) -> Cow<'_, str> {
+        let token = &self.text[cite.span.clone()];
+        if self.syntax == Syntax::Latex && cite.kind == CitationKind::Uri && token.contains("\\&") {
+            Cow::Owned(token.replace("\\&", "&"))
+        } else {
+            Cow::Borrowed(token)
+        }
+    }
+
+    fn at(&self, selection: Bytes<usize>) -> Option<&Citation> {
+        self.citations.iter().find(|citation| {
+            let mut start = citation.span.start;
+            if citation.kind == CitationKind::Key && self.text[..start].ends_with('@') {
+                start -= 1;
+            }
+            if selection.is_empty() {
+                start <= selection.start && selection.start <= citation.span.end
+            } else {
+                start < selection.end && selection.start < citation.span.end
+            }
+        })
+    }
+
+    fn key_at(&self, position: Position) -> Option<&str> {
+        let offset = self.offset(position)?;
+        let citation = self.at(offset..offset)?;
+        (citation.kind == CitationKind::Key).then(|| &self.text[citation.span.clone()])
+    }
+
+    fn occurrences(&self, key: &str) -> impl Iterator<Item = Range> {
+        self.citations
+            .iter()
+            .filter(move |cite| {
+                cite.kind == CitationKind::Key && &self.text[cite.span.clone()] == key
             })
+            .map(|cite| self.range(cite.span.clone()))
     }
 
     fn block_completion(&self, span: &Bytes<usize>, quote: &str) -> String {
@@ -124,23 +162,25 @@ impl Document {
 
 impl Backend {
     pub(crate) fn new(client: Client, source: zotero::Source, interval: Duration) -> Self {
-        let index = RwLock::new(source.cached_index());
+        // Select cache slices only after applying the client's initialization options.
         let shared = Arc::new(Shared {
             client,
             documents: RwLock::default(),
-            index,
-            source: Mutex::new(RefreshState {
+            index: RwLock::default(),
+            source: Arc::new(Mutex::new(RefreshState {
                 source,
                 retry: None,
-            }),
+            })),
             wake: Notify::new(),
             publishing: Mutex::new(()),
+            diagnostics_enabled: AtomicBool::new(true),
         });
         Self {
             shared,
             interval,
             polling: OnceLock::new(),
             versioned_edits: OnceLock::new(),
+            literal_actions: OnceLock::new(),
         }
     }
 
@@ -169,6 +209,7 @@ impl Backend {
         };
         CodeAction {
             title,
+            kind: Some(INSERT_KIND),
             edit: Some(edit),
             ..CodeAction::default()
         }
@@ -185,6 +226,14 @@ impl Drop for Backend {
 }
 
 impl Shared {
+    fn configure(&self, settings: &Value) -> bool {
+        let settings = settings.get("zotero").unwrap_or(settings);
+        let Some(enabled) = settings.get("diagnostics").and_then(Value::as_bool) else {
+            return false;
+        };
+        self.diagnostics_enabled.swap(enabled, Ordering::Relaxed) != enabled
+    }
+
     fn document(&self, uri: &Uri) -> Option<Arc<Document>> {
         self.documents
             .read()
@@ -197,20 +246,32 @@ impl Shared {
         self.index.read().expect("index lock").clone()
     }
 
-    async fn refresh(&self, force: bool) -> std::result::Result<(), String> {
+    async fn refresh(self: &Arc<Self>, force: bool) -> std::result::Result<(), String> {
         let requested = force.then(Instant::now);
-        let mut state = self.source.lock().await;
+        let mut state = self.source.clone().lock_owned().await;
         if !force && state.retry.is_some_and(|(at, _)| Instant::now() < at) {
             return Ok(());
         }
         match state.source.refresh(requested).await {
-            Ok(index) => {
+            Ok(change) => {
                 state.retry = None;
-                if let Some(index) = index {
-                    *self.index.write().expect("index lock") = Some(index);
-                    // Keep the source lock until the index swap, so a concurrent
-                    // refresh cannot overwrite a newer index with an older one.
-                    drop(state);
+                if change == zotero::Refresh::Unchanged {
+                    return Ok(());
+                }
+                // Network reads are cancellable. Once every page is validated,
+                // finish the disk and index swap together even if the request
+                // is cancelled. Hold the refresh lock, not the editor's read lock.
+                let shared = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    state.source.persist();
+                    if change == zotero::Refresh::Reindex {
+                        let index = state.source.cached_index();
+                        *shared.index.write().expect("index lock") = index;
+                    }
+                })
+                .await
+                .map_err(|err| err.to_string())?;
+                if change == zotero::Refresh::Reindex {
                     self.publish(None).await;
                 }
                 Ok(())
@@ -245,7 +306,9 @@ impl Shared {
         let index = self.index();
         for (uri, doc) in docs {
             let diagnostics = match (&doc, &index) {
-                (Some(doc), Some(index)) => diagnostics(doc, index),
+                (Some(doc), Some(index)) if self.diagnostics_enabled.load(Ordering::Relaxed) => {
+                    diagnostics(doc, index)
+                }
                 _ => Vec::new(),
             };
             self.client
@@ -257,6 +320,17 @@ impl Shared {
 
 impl LanguageServer for Backend {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
+        {
+            let mut state = self.shared.source.lock().await;
+            if let Some(options) = params.initialization_options {
+                self.shared.configure(&options);
+                state
+                    .source
+                    .configure_groups(options.get("zotero").unwrap_or(&options))
+                    .map_err(|err| Error::invalid_params(err.to_string()))?;
+            }
+            *self.shared.index.write().expect("index lock") = state.source.cached_index();
+        }
         let versioned_edits = params
             .capabilities
             .workspace
@@ -264,6 +338,13 @@ impl LanguageServer for Backend {
             .and_then(|e| e.document_changes)
             .unwrap_or_default();
         let _ = self.versioned_edits.set(versioned_edits);
+        let literal_actions = params
+            .capabilities
+            .text_document
+            .and_then(|doc| doc.code_action)
+            .and_then(|actions| actions.code_action_literal_support)
+            .is_some();
+        let _ = self.literal_actions.set(literal_actions);
         Ok(InitializeResult {
             capabilities: ServerCapabilities {
                 position_encoding: Some(PositionEncodingKind::UTF16),
@@ -284,11 +365,22 @@ impl LanguageServer for Backend {
                     ..CompletionOptions::default()
                 }),
                 hover_provider: Some(HoverProviderCapability::Simple(true)),
+                document_symbol_provider: Some(OneOf::Left(true)),
+                definition_provider: Some(OneOf::Left(true)),
+                references_provider: Some(OneOf::Left(true)),
+                document_highlight_provider: Some(OneOf::Left(true)),
                 document_link_provider: Some(DocumentLinkOptions {
                     resolve_provider: None,
                     work_done_progress_options: WorkDoneProgressOptions::default(),
                 }),
-                code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
+                code_action_provider: Some(if literal_actions {
+                    CodeActionProviderCapability::Options(CodeActionOptions {
+                        code_action_kinds: Some(vec![OPEN_KIND, INSERT_KIND]),
+                        ..CodeActionOptions::default()
+                    })
+                } else {
+                    CodeActionProviderCapability::Simple(true)
+                }),
                 execute_command_provider: Some(ExecuteCommandOptions {
                     commands: [OPEN_ITEM, OPEN_PDF, REFRESH].map(str::to_owned).to_vec(),
                     ..ExecuteCommandOptions::default()
@@ -328,6 +420,12 @@ impl LanguageServer for Backend {
             task.abort();
         }
         Ok(())
+    }
+
+    async fn did_change_configuration(&self, params: DidChangeConfigurationParams) {
+        if self.shared.configure(&params.settings) {
+            self.shared.publish(None).await;
+        }
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
@@ -417,7 +515,7 @@ impl LanguageServer for Backend {
                 .into_iter()
                 .enumerate()
                 .map(|(rank, note)| {
-                    let label = annotation_label(&note.text, &note.comment);
+                    let label = annotation_label(note);
                     CompletionItem {
                         filter_text: Some(format!(
                             "{typed} {label} {} {}",
@@ -482,21 +580,120 @@ impl LanguageServer for Backend {
         else {
             return Ok(None);
         };
-        let Some(item) = index.find(cite.token) else {
+        let token = doc.token(cite);
+        let Some(item) = index.find(&token) else {
             return Ok(None);
         };
-        let note = if cite.kind == CitationKind::Uri {
-            index.annotation_for_uri(item, cite.token)
+        let default_pdf;
+        let (note, pdf) = if matches!(
+            Link::parse(&token).map(|link| link.target),
+            Some(Target::Pdf { .. })
+        ) {
+            (index.annotation_for_uri(item, &token), Some(token.as_ref()))
         } else {
-            None
+            default_pdf = item.pdf_uri();
+            (None, default_pdf.as_deref())
         };
         Ok(Some(Hover {
-            range: Some(doc.range(cite.span)),
+            range: Some(doc.range(cite.span.clone())),
             contents: HoverContents::Markup(MarkupContent {
                 kind: MarkupKind::Markdown,
-                value: render::hover(item, note),
+                value: render::hover(item, note, pdf),
             }),
         }))
+    }
+
+    async fn document_symbol(
+        &self,
+        params: DocumentSymbolParams,
+    ) -> Result<Option<DocumentSymbolResponse>> {
+        let Some(doc) = self.shared.document(&params.text_document.uri) else {
+            return Ok(None);
+        };
+        let index = self.shared.index();
+        let symbols = doc
+            .citations
+            .iter()
+            .filter(|cite| cite.kind == CitationKind::Key)
+            .map(|cite| {
+                let key = &doc.text[cite.span.clone()];
+                let detail = match index.as_ref().and_then(|idx| idx.find(key)) {
+                    Some(item) => format!("{} ({}) · {}", item.authors, item.year, item.title),
+                    None => "[unresolved]".into(),
+                };
+                let range = doc.range(cite.span.clone());
+                #[allow(deprecated)] // ls-types requires the legacy field even when omitted.
+                DocumentSymbol {
+                    name: key.into(),
+                    detail: Some(detail),
+                    kind: SymbolKind::KEY,
+                    tags: None,
+                    deprecated: None,
+                    range,
+                    selection_range: range,
+                    children: None,
+                }
+            })
+            .collect();
+        Ok(Some(DocumentSymbolResponse::Nested(symbols)))
+    }
+
+    async fn goto_definition(
+        &self,
+        params: GotoDefinitionParams,
+    ) -> Result<Option<GotoDefinitionResponse>> {
+        let params = params.text_document_position_params;
+        let uri = &params.text_document.uri;
+        let Some(doc) = self.shared.document(uri) else {
+            return Ok(None);
+        };
+        let Some(key) = doc.key_at(params.position) else {
+            return Ok(None);
+        };
+        Ok(bibliography::definition(uri, &doc.text, doc.syntax, key)
+            .await
+            .map(GotoDefinitionResponse::Scalar))
+    }
+
+    async fn references(&self, params: ReferenceParams) -> Result<Option<Vec<Location>>> {
+        let params = params.text_document_position;
+        let uri = params.text_document.uri;
+        let Some(doc) = self.shared.document(&uri) else {
+            return Ok(None);
+        };
+        let Some(key) = doc.key_at(params.position) else {
+            return Ok(None);
+        };
+        // A bibliography entry is not a declaration in this manuscript.
+        Ok(Some(
+            doc.occurrences(key)
+                .map(|range| Location {
+                    uri: uri.clone(),
+                    range,
+                })
+                .collect(),
+        ))
+    }
+
+    async fn document_highlight(
+        &self,
+        params: DocumentHighlightParams,
+    ) -> Result<Option<Vec<DocumentHighlight>>> {
+        let params = params.text_document_position_params;
+        let Some(doc) = self.shared.document(&params.text_document.uri) else {
+            return Ok(None);
+        };
+        let Some(key) = doc.key_at(params.position) else {
+            return Ok(None);
+        };
+        Ok(Some(
+            doc.occurrences(key)
+                .map(|range| DocumentHighlight {
+                    range,
+                    kind: Some(DocumentHighlightKind::READ),
+                })
+                .collect(),
+        ))
     }
 
     async fn document_link(&self, params: DocumentLinkParams) -> Result<Option<Vec<DocumentLink>>> {
@@ -504,20 +701,20 @@ impl LanguageServer for Backend {
             return Ok(None);
         };
         let index = self.shared.index();
-        let links = parser::citations(&doc.text, doc.syntax)
-            .into_iter()
+        let links = doc
+            .citations
+            .iter()
             .filter_map(|cite| {
+                let token = doc.token(cite);
                 let target = match cite.kind {
-                    CitationKind::Key => index
-                        .as_ref()?
-                        .find(cite.token)?
-                        .select_uri()
-                        .parse()
-                        .ok()?,
-                    CitationKind::Uri => cite.token.parse().ok()?,
+                    CitationKind::Key => index.as_ref()?.find(&token)?.select_uri().parse().ok()?,
+                    CitationKind::Uri => {
+                        Link::parse(&token)?;
+                        token.parse().ok()?
+                    }
                 };
                 Some(DocumentLink {
-                    range: doc.range(cite.span),
+                    range: doc.range(cite.span.clone()),
                     target: Some(target),
                     tooltip: None,
                     data: None,
@@ -528,14 +725,22 @@ impl LanguageServer for Backend {
     }
 
     async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
-        if params.context.only.is_some() {
+        let literal = self.literal_actions.get() == Some(&true);
+        let wants = |kind: CodeActionKind| {
+            params.context.only.as_ref().is_none_or(|only| {
+                only.is_empty()
+                    || only
+                        .iter()
+                        .any(|filter| matches!(filter.as_str(), "" | "zotero") || *filter == kind)
+            })
+        };
+        let open = wants(OPEN_KIND);
+        let insert = literal && wants(INSERT_KIND);
+        if !open && !insert {
             return Ok(None);
         }
         let uri = &params.text_document.uri;
         let Some(doc) = self.shared.document(uri) else {
-            return Ok(None);
-        };
-        let Some(index) = self.shared.index() else {
             return Ok(None);
         };
         let Some(start) = doc.offset(params.range.start) else {
@@ -547,21 +752,44 @@ impl LanguageServer for Backend {
         let Some(cite) = doc.at(start..end) else {
             return Ok(None);
         };
-        let Some(item) = index.find(cite.token) else {
-            return Ok(None);
-        };
-        let mut actions = Vec::with_capacity(item.annotations.len() + 3);
-        if cite.kind == CitationKind::Uri && cite.token.starts_with(PDF_URI_PREFIX) {
+        let token = doc.token(cite);
+        let link = Link::parse(&token);
+        let mut actions = Vec::new();
+        if open && matches!(link.map(|l| l.target), Some(Target::Pdf { .. })) {
             actions.push(open_action(
+                literal,
                 "在 Zotero 中打开链接中的 PDF 位置",
                 OPEN_PDF,
-                cite.token,
+                &token,
             ));
-        } else if item.pdf_uri().is_some() {
-            actions.push(open_action("在 Zotero 中打开 PDF", OPEN_PDF, &item.key));
         }
-        actions.push(open_action("在 Zotero 中定位条目", OPEN_ITEM, &item.key));
-        if !item.annotations.is_empty() {
+        let index = self.shared.index();
+        let Some(item) = index.as_ref().and_then(|index| index.find(&token)) else {
+            // A validated explicit URI also works without a cached library.
+            if open && matches!(link.map(|l| l.target), Some(Target::Select)) {
+                actions.push(open_action(
+                    literal,
+                    "在 Zotero 中定位条目",
+                    OPEN_ITEM,
+                    &token,
+                ));
+            }
+            return Ok((!actions.is_empty()).then_some(actions));
+        };
+        if open {
+            if actions.is_empty()
+                && let Some(pdf) = item.pdf_uri()
+            {
+                actions.push(open_action(literal, "在 Zotero 中打开 PDF", OPEN_PDF, &pdf));
+            }
+            actions.push(open_action(
+                literal,
+                "在 Zotero 中定位条目",
+                OPEN_ITEM,
+                &item.select_uri(),
+            ));
+        }
+        if insert && !item.annotations.is_empty() {
             let line = doc.position(cite.span.end).line as usize;
             let position = doc.position(doc.line_bounds(line).expect("known line").end);
             actions.push(self.annotation_action(
@@ -576,51 +804,50 @@ impl LanguageServer for Backend {
                     uri,
                     &doc,
                     position,
-                    format!("插入批注 · {}", annotation_label(&note.text, &note.comment)),
+                    format!("插入批注 · {}", annotation_label(note)),
                     render::annotation_edit(std::slice::from_ref(note), doc.syntax),
                 )
             }));
         }
-        Ok(Some(actions))
+        Ok((!actions.is_empty()).then_some(actions))
     }
 
     async fn execute_command(&self, params: ExecuteCommandParams) -> Result<Option<Value>> {
         match params.command.as_str() {
             REFRESH if params.arguments.is_empty() => {
-                let shared = self.shared.clone();
-                tokio::spawn(async move { shared.refresh(true).await })
-                    .await
-                    .map_err(|err| command_error(err.to_string()))?
-                    .map_err(command_error)?;
+                self.shared.refresh(true).await.map_err(command_error)?;
             }
             OPEN_ITEM | OPEN_PDF => {
                 let [Value::String(key)] = params.arguments.as_slice() else {
                     return Err(Error::invalid_params("expected Zotero item key"));
                 };
-                let index = self
-                    .shared
-                    .index()
-                    .ok_or_else(|| Error::invalid_params("no Zotero index"))?;
-                let item = index
-                    .find(key)
-                    .ok_or_else(|| Error::invalid_params("unknown Zotero item"))?;
-                let uri;
-                let target = match params.command.as_str() {
-                    OPEN_PDF if key.starts_with(PDF_URI_PREFIX) => key.as_str(),
-                    OPEN_PDF => {
-                        uri = item
-                            .pdf_uri()
-                            .ok_or_else(|| Error::invalid_params("item has no PDF"))?;
-                        &uri
+                let resolved;
+                let target = match (params.command.as_str(), Link::parse(key).map(|l| l.target)) {
+                    (OPEN_PDF, Some(Target::Pdf { .. })) | (OPEN_ITEM, Some(Target::Select)) => {
+                        key.as_str()
                     }
-                    _ => {
-                        uri = item.select_uri();
-                        &uri
+                    (_, Some(_)) => return Err(Error::invalid_params("wrong Zotero URI action")),
+                    (command, None) => {
+                        let index = self
+                            .shared
+                            .index()
+                            .ok_or_else(|| Error::invalid_params("no Zotero index"))?;
+                        let item = index
+                            .find(key)
+                            .ok_or_else(|| Error::invalid_params("unknown Zotero item"))?;
+                        resolved = if command == OPEN_PDF {
+                            item.pdf_uri()
+                                .ok_or_else(|| Error::invalid_params("item has no PDF"))?
+                        } else {
+                            item.select_uri()
+                        };
+                        &resolved
                     }
                 };
                 zotero::open_uri(target)
                     .await
                     .map_err(|err| command_error(err.to_string()))?;
+                return Ok(Some(Value::String(target.to_owned())));
             }
             _ => return Err(Error::invalid_params("unknown Zotero command or arguments")),
         }
@@ -635,19 +862,31 @@ fn command_error(message: String) -> Error {
     }
 }
 
-fn open_action(title: &str, command: &str, target: &str) -> CodeActionOrCommand {
-    CodeActionOrCommand::Command(Command::new(
+fn open_action(literal: bool, title: &str, command: &str, target: &str) -> CodeActionOrCommand {
+    let command = Command::new(
         title.to_owned(),
         command.to_owned(),
         Some(vec![Value::String(target.to_owned())]),
-    ))
+    );
+    if !literal {
+        return CodeActionOrCommand::Command(command);
+    }
+    CodeAction {
+        title: title.to_owned(),
+        kind: Some(OPEN_KIND),
+        command: Some(command),
+        ..CodeAction::default()
+    }
+    .into()
 }
 
-fn annotation_label(text: &str, comment: &str) -> String {
-    let text = if text.trim().is_empty() {
-        comment
+fn annotation_label(note: &crate::index::Annotation) -> String {
+    let text = if !note.text.trim().is_empty() {
+        &note.text
+    } else if !note.comment.trim().is_empty() {
+        &note.comment
     } else {
-        text
+        return format!("批注 {}", note.key);
     };
     let mut chars = text.trim().chars();
     let mut label: String = chars
@@ -662,22 +901,21 @@ fn annotation_label(text: &str, comment: &str) -> String {
 }
 
 fn diagnostics(doc: &Document, index: &Index) -> Vec<Diagnostic> {
-    parser::citations(&doc.text, doc.syntax)
-        .into_iter()
+    doc.citations
+        .iter()
         .filter_map(|cite| {
-            if !cite.explicit
-                || (cite.kind == CitationKind::Uri
-                    && !cite.token.starts_with("zotero://select/library/items/")
-                    && !cite.token.starts_with(PDF_URI_PREFIX))
-                || index.find(cite.token).is_some()
+            let token = doc.token(cite);
+            if (cite.kind == CitationKind::Uri
+                && Link::parse(&token).is_none_or(|link| !index.has_library(link.library)))
+                || index.find(&token).is_some()
             {
                 return None;
             }
             Some(Diagnostic {
-                range: doc.range(cite.span),
-                severity: Some(DiagnosticSeverity::HINT),
+                range: doc.range(cite.span.clone()),
+                severity: Some(DiagnosticSeverity::WARNING),
                 source: Some("zotero-lsp".into()),
-                message: format!("未在 Zotero 个人文库中找到 {}", cite.token),
+                message: format!("未在 Zotero 本地索引中找到 {token}"),
                 ..Diagnostic::default()
             })
         })

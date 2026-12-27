@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ops::Range;
 
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
@@ -35,8 +36,7 @@ pub(crate) fn syntax(language_id: &str, path: &str) -> Option<Syntax> {
 }
 
 #[derive(Debug)]
-pub(crate) struct Citation<'a> {
-    pub token: &'a str,
+pub(crate) struct Citation {
     pub span: Range<usize>,
     pub explicit: bool,
     pub kind: CitationKind,
@@ -57,7 +57,7 @@ pub(crate) struct Completion<'a> {
 
 // Mask only syntax that cannot contain a citation. Brackets in Markdown remain
 // visible, including brackets nested in ordinary prose or links.
-fn masked(text: &str, syntax: Syntax) -> Vec<bool> {
+pub(crate) fn masked(text: &str, syntax: Syntax) -> Vec<bool> {
     let bytes = text.as_bytes();
     let mut mask = vec![false; bytes.len()];
     let mut i = 0;
@@ -146,18 +146,19 @@ fn masked(text: &str, syntax: Syntax) -> Vec<bool> {
                     if bytes.get(p) == Some(&b'*') {
                         p += 1;
                     }
-                    if let Some(&delim) = bytes.get(p) {
-                        if !delim.is_ascii_alphabetic() && !delim.is_ascii_whitespace() {
-                            let end = bytes[p + 1..]
-                                .iter()
-                                .position(|&b| b == delim || b == b'\n')
-                                .map_or(bytes.len(), |n| {
-                                    p + 1 + n + usize::from(bytes[p + 1 + n] == delim)
-                                });
-                            mask[i..end].fill(true);
-                            i = end;
-                            continue;
-                        }
+                    if let Some(&delim) = bytes.get(p)
+                        && !delim.is_ascii_alphabetic()
+                        && !delim.is_ascii_whitespace()
+                    {
+                        let end = bytes[p + 1..]
+                            .iter()
+                            .position(|&b| b == delim || b == b'\n')
+                            .map_or(bytes.len(), |n| {
+                                p + 1 + n + usize::from(bytes[p + 1 + n] == delim)
+                            });
+                        mask[i..end].fill(true);
+                        i = end;
+                        continue;
                     }
                 }
             }
@@ -202,6 +203,15 @@ fn masked(text: &str, syntax: Syntax) -> Vec<bool> {
                 && !text[..i].chars().next_back().is_some_and(key_char)
             {
                 mask_typst_expression(bytes, i, &mut mask);
+                // Our Typst annotation edits use #link("zotero://…")[…].
+                // Only expose that literal, never arbitrary strings in code.
+                if let Some(dest) = text[i..].strip_prefix("#link(\"")
+                    && dest.starts_with("zotero://")
+                    && let Some(end) = dest.find('"')
+                {
+                    let start = i + "#link(\"".len();
+                    mask[start..start + end].fill(false);
+                }
             }
         }
         if matches!(syntax, Syntax::Markdown | Syntax::Typst)
@@ -460,19 +470,38 @@ fn command_keys(text: &str, syntax: Syntax, mask: &[bool], mut visit: impl FnMut
                 if bytes.get(p) == Some(&b'{') {
                     p += 1;
                     let mut start = p;
-                    while p < bytes.len() && !mask[p] && !matches!(bytes[p], b'}' | b'\n') {
+                    while p < bytes.len() && !matches!(bytes[p], b'}' | b'{' | b'\\') {
+                        if mask[p] || bytes[p] == b'\n' {
+                            // Continue wrapped lists only between keys, not into
+                            // following prose when a closing brace is missing.
+                            if !text[start..p].trim().is_empty() {
+                                break;
+                            }
+                            if mask[p] {
+                                if bytes[p] != b'%' {
+                                    break;
+                                }
+                                while p < bytes.len() && mask[p] {
+                                    p += 1;
+                                }
+                            } else {
+                                p += 1;
+                            }
+                            start = p;
+                            continue;
+                        }
                         if bytes[p] == b',' {
-                            visit(trim_range(text, start..p));
+                            visit(start..p);
                             start = p + 1;
                         }
                         p += 1;
                     }
-                    visit(trim_range(text, start..p));
+                    visit(start..p);
                     i = p;
                     continue;
                 }
             }
-        } else if syntax == Syntax::Typst && text[i..].starts_with("#cite") {
+        } else if syntax == Syntax::Typst && text[i..].starts_with("#cite") && !escaped(bytes, i) {
             let mut p = i + 5;
             while bytes.get(p).is_some_and(u8::is_ascii_whitespace) {
                 p += 1;
@@ -482,16 +511,41 @@ fn command_keys(text: &str, syntax: Syntax, mask: &[bool], mut visit: impl FnMut
                 while bytes.get(p).is_some_and(u8::is_ascii_whitespace) {
                     p += 1;
                 }
-                if bytes.get(p) == Some(&b'<') {
-                    let start = p + 1;
-                    p = start;
-                    while p < bytes.len() && !mask[p] && !matches!(bytes[p], b'>' | b')' | b'\n') {
+                // Label arguments can be wrapped in a tuple. Stop before
+                // named parameters and supplements; those are not citekeys.
+                if bytes.get(p) == Some(&b'(') {
+                    p += 1;
+                }
+                loop {
+                    while bytes.get(p).is_some_and(u8::is_ascii_whitespace) {
                         p += 1;
                     }
-                    visit(trim_range(text, start..p));
-                    i = p;
-                    continue;
+                    if bytes.get(p) != Some(&b'<') || mask[p] {
+                        break;
+                    }
+                    p += 1;
+                    let start = p;
+                    while p < bytes.len()
+                        && !mask[p]
+                        && !matches!(bytes[p], b'>' | b')' | b',' | b'\n')
+                    {
+                        p += 1;
+                    }
+                    visit(start..p);
+                    if bytes.get(p) != Some(&b'>') {
+                        break;
+                    }
+                    p += 1;
+                    while bytes.get(p).is_some_and(u8::is_ascii_whitespace) {
+                        p += 1;
+                    }
+                    if bytes.get(p) != Some(&b',') {
+                        break;
+                    }
+                    p += 1;
                 }
+                i = p;
+                continue;
             }
         }
         i += 1;
@@ -501,19 +555,21 @@ fn command_keys(text: &str, syntax: Syntax, mask: &[bool], mut visit: impl FnMut
     }
 }
 
-pub(crate) fn citations(text: &str, syntax: Syntax) -> Vec<Citation<'_>> {
+pub(crate) fn citations(text: &str, syntax: Syntax) -> Vec<Citation> {
     let mask = masked(text, syntax);
     let mut result = Vec::new();
     command_keys(text, syntax, &mask, |span| {
-        if !span.is_empty() {
+        let span = trim_range(text, span);
+        if !span.is_empty() && &text[span.clone()] != "*" {
             result.push(Citation {
-                token: &text[span.clone()],
                 span,
                 explicit: true,
                 kind: CitationKind::Key,
             });
         }
     });
+    let command_count = result.len();
+    let mut labels = HashSet::new();
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -521,11 +577,26 @@ pub(crate) fn citations(text: &str, syntax: Syntax) -> Vec<Citation<'_>> {
             i += 1;
             continue;
         }
+        // A Typst @reference can also point at a local label. Only definitions
+        // outside #cite count, and they can come after the reference.
+        if syntax == Syntax::Typst && bytes[i] == b'<' && !escaped(bytes, i) {
+            let start = i + 1;
+            let end = key_end(text, start, None);
+            if end > start
+                && bytes.get(end) == Some(&b'>')
+                && result[..command_count]
+                    .binary_search_by_key(&start, |c| c.span.start)
+                    .is_err()
+            {
+                labels.insert(&text[start..end]);
+            }
+        }
         if text[i..].starts_with("zotero://") {
             let start = i;
             i += "zotero://".len();
             while i < bytes.len()
                 && !mask[i]
+                && bytes[i].is_ascii()
                 && !bytes[i].is_ascii_whitespace()
                 && !matches!(
                     bytes[i],
@@ -541,7 +612,6 @@ pub(crate) fn citations(text: &str, syntax: Syntax) -> Vec<Citation<'_>> {
             }
             let span = start..i;
             result.push(Citation {
-                token: &text[span.clone()],
                 span,
                 explicit: true,
                 kind: CitationKind::Uri,
@@ -554,7 +624,6 @@ pub(crate) fn citations(text: &str, syntax: Syntax) -> Vec<Citation<'_>> {
             if end > start {
                 let span = start..end;
                 result.push(Citation {
-                    token: &text[span.clone()],
                     span,
                     explicit: syntax == Syntax::Markdown && bracket_start(text, i).is_some(),
                     kind: CitationKind::Key,
@@ -568,6 +637,9 @@ pub(crate) fn citations(text: &str, syntax: Syntax) -> Vec<Citation<'_>> {
             i += 1;
         }
     }
+    if !labels.is_empty() {
+        result.retain(|cite| cite.explicit || !labels.contains(&text[cite.span.clone()]));
+    }
     result.sort_by_key(|citation| citation.span.start);
     result
 }
@@ -578,8 +650,17 @@ pub(crate) fn completion(text: &str, syntax: Syntax, offset: usize) -> Option<Co
     }
     let mask = masked(text, syntax);
     let mut found = None;
-    command_keys(text, syntax, &mask, |span| {
-        if span.start <= offset && offset <= span.end {
+    command_keys(text, syntax, &mask, |raw| {
+        if raw.contains(&offset) || offset == raw.end {
+            let span = trim_range(text, raw);
+            let span = if span.is_empty() {
+                offset..offset
+            } else {
+                span
+            };
+            if offset < span.start || offset > span.end {
+                return;
+            }
             found = Some(Completion {
                 query: &text[span.start..offset],
                 span,
@@ -614,13 +695,12 @@ pub(crate) fn completion(text: &str, syntax: Syntax, offset: usize) -> Option<Co
                 }
                 if filter_start <= offset && offset <= end {
                     let mut span = i..offset;
-                    if let Some(open) = bracket {
-                        if text[open + 1..i].trim().is_empty()
-                            && text[offset..end].trim().is_empty()
-                            && bytes.get(end) == Some(&b']')
-                        {
-                            span = open..end + 1;
-                        }
+                    if let Some(open) = bracket
+                        && text[open + 1..i].trim().is_empty()
+                        && text[offset..end].trim().is_empty()
+                        && bytes.get(end) == Some(&b']')
+                    {
+                        span = open..end + 1;
                     }
                     return Some(Completion {
                         query: &text[filter_start..offset],
@@ -634,7 +714,7 @@ pub(crate) fn completion(text: &str, syntax: Syntax, offset: usize) -> Option<Co
                     end = start;
                     while end < bytes.len()
                         && !mask[end]
-                        && !matches!(bytes[end], b']' | b';' | b',' | b'\n' | b'#')
+                        && !matches!(bytes[end], b']' | b';' | b',' | b'\n' | b'#' | b'@')
                     {
                         end += 1;
                     }
@@ -665,7 +745,7 @@ mod tests {
         citations(text, syntax)
             .into_iter()
             .filter(|c| c.kind == CitationKind::Key)
-            .map(|c| (c.token, c.explicit))
+            .map(|c| (&text[c.span], c.explicit))
             .collect()
     }
 
@@ -711,7 +791,10 @@ mod tests {
         let text = "<zotero://select/library/items/ABC>";
         let found = citations(text, Syntax::Typst);
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].token, "zotero://select/library/items/ABC");
+        assert_eq!(
+            &text[found[0].span.clone()],
+            "zotero://select/library/items/ABC"
+        );
         assert_eq!(found[0].kind, CitationKind::Uri);
     }
 
@@ -721,7 +804,7 @@ mod tests {
         let uris: Vec<_> = citations(text, Syntax::Markdown)
             .into_iter()
             .filter(|c| c.kind == CitationKind::Uri)
-            .map(|c| c.token)
+            .map(|c| &text[c.span])
             .collect();
         assert_eq!(
             uris,
@@ -748,6 +831,47 @@ mod tests {
         let c = completion(text, Syntax::Latex, offset).unwrap();
         assert_eq!(c.query, "中文 标");
         assert_eq!(&text[c.span], "中文 标题");
+    }
+
+    #[test]
+    fn lists_complete_only_the_active_key_and_preserve_locators() {
+        let pair = "\\cite{a, b}";
+        assert_eq!(keys(pair, Syntax::Latex), [("a", true), ("b", true)]);
+        let second = completion(pair, Syntax::Latex, pair.find('}').unwrap()).unwrap();
+        assert_eq!(&pair[second.span], "b");
+        for (syntax, text) in [
+            (Syntax::Latex, "\\cite{a, b, c}"),
+            (Syntax::Latex, "\\citep[see]{a, % wrap\n  b, c}"),
+            (Syntax::Typst, "#cite((<a>, <b>, <c>))"),
+            (Syntax::Typst, "#cite(<a>, <b>, <c>, supplement: [p. 3])"),
+            (Syntax::Markdown, "[@a, @b; @c, p. 3]"),
+        ] {
+            let all = keys(text, syntax);
+            assert_eq!(all, [("a", true), ("b", true), ("c", true)], "{text}");
+            let cursor = text.find('b').unwrap() + 1;
+            let result = completion(text, syntax, cursor).unwrap();
+            assert_eq!(result.query, "b");
+            assert_eq!(&text[result.span], "b");
+        }
+        for text in ["\\cite{a,", "\\cite{a, ", "\\cite{a,\n  "] {
+            let current = completion(text, Syntax::Latex, text.len()).unwrap();
+            assert_eq!(current.span, text.len()..text.len());
+        }
+        assert!(keys("\\nocite{*}", Syntax::Latex).is_empty());
+    }
+
+    #[test]
+    fn typst_local_labels_are_not_dead_citations_and_pdf_edits_remain_links() {
+        let text = "@sec:intro @missing #cite(<paper>) = Introduction <sec:intro>\n#link(\"zotero://open-pdf/groups/12/items/PDF00001?page=2\")[p. 2]";
+        assert_eq!(
+            keys(text, Syntax::Typst),
+            [("missing", false), ("paper", true)]
+        );
+        let links = citations(text, Syntax::Typst);
+        assert_eq!(
+            &text[links[2].span.clone()],
+            "zotero://open-pdf/groups/12/items/PDF00001?page=2"
+        );
     }
 
     #[test]
