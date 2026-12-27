@@ -1,0 +1,166 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  validate:
+    name: Validate release tag
+    # The v* tag ruleset must restrict creation, updates, and deletions.
+    if: github.ref_protected && github.event.created
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.tag.outputs.commit }}
+      tag-object: ${{ steps.tag.outputs.tag-object }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check tag, package version, and main ancestry
+        id: tag
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          number = r"(0|[1-9][0-9]*)"
+          if not re.fullmatch(rf"v{number}\.{number}\.{number}", tag):
+              raise SystemExit("Release tag must be vX.Y.Z with no leading zeros.")
+
+          version = tag[1:]
+          package = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["package"]
+          if package["version"] != version:
+              raise SystemExit("Release tag version must match Cargo.toml [package].version.")
+
+          lockfile = tomllib.loads(Path("Cargo.lock").read_text(encoding="utf-8"))
+          versions = [entry["version"] for entry in lockfile["package"]
+                      if entry["name"] == package["name"] and "source" not in entry]
+          if versions != [version]:
+              raise SystemExit("Release tag version must match the local package in Cargo.lock.")
+          PY
+
+          commit=$(git rev-parse --verify HEAD)
+          tagged_commit=$(git rev-parse --verify "${GITHUB_REF}^{commit}")
+          if [[ "$commit" != "$tagged_commit" ]]; then
+            echo '::error::Release tag does not point to the triggering commit.'
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
+            echo '::error::Release commit must be reachable from main.'
+            exit 1
+          fi
+
+          tag_object=$(git rev-parse --verify "$GITHUB_REF")
+          printf 'commit=%s\ntag-object=%s\n' "$commit" "$tag_object" >> "$GITHUB_OUTPUT"
+
+  checks:
+    name: Run CI before release
+    needs: validate
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: [validate, checks]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            extension: tar.gz
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            extension: tar.gz
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            extension: tar.gz
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            extension: zip
+    env:
+      TARGET: ${{ matrix.target }}
+      ARCHIVE: zotero-lsp-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.extension }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
+      - name: Set up Rust stable
+        run: rustup toolchain install stable --profile minimal
+      - name: Build release binary
+        run: cargo +stable build --locked --release --bin zotero-lsp --target "$TARGET"
+      - name: Package binary and documentation
+        run: |
+          mkdir -p dist
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python -m zipfile -c "dist/$ARCHIVE" \
+              "target/$TARGET/release/zotero-lsp.exe" README.md CHANGELOG.md
+          else
+            tar -czf "dist/$ARCHIVE" README.md CHANGELOG.md \
+              -C "target/$TARGET/release" zotero-lsp
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.ARCHIVE }}
+          path: dist/${{ env.ARCHIVE }}
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  publish:
+    name: Publish GitHub Release
+    needs: [validate, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: assets
+          pattern: zotero-lsp-*
+          merge-multiple: true
+      - name: Checksum and publish release assets
+        working-directory: assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          EXPECTED_TAG_OBJECT: ${{ needs.validate.outputs.tag-object }}
+        run: |
+          archives=(
+            "zotero-lsp-$TAG-x86_64-unknown-linux-gnu.tar.gz"
+            "zotero-lsp-$TAG-aarch64-apple-darwin.tar.gz"
+            "zotero-lsp-$TAG-x86_64-apple-darwin.tar.gz"
+            "zotero-lsp-$TAG-x86_64-pc-windows-msvc.zip"
+          )
+          sha256sum "${archives[@]}" > SHA256SUMS.txt
+
+          # --verify-tag checks existence, not whether the ref moved since validation.
+          tag_object=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.sha')
+          if [[ "$tag_object" != "$EXPECTED_TAG_OBJECT" ]]; then
+            echo '::error::Release tag changed after validation.'
+            exit 1
+          fi
+          gh release create "$TAG" "${archives[@]}" SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
