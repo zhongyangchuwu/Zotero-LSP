@@ -1,6 +1,6 @@
 # [Zotero-LSP](https://github.com/zhongyangchuwu/Zotero-LSP) 更新日志
 
-## [1.0.0](https://github.com/zhongyangchuwu/Zotero-LSP/releases/tag/v1.0.0)
+## [1.0.1](https://github.com/zhongyangchuwu/Zotero-LSP/releases/tag/v1.0.1)
 
 首个稳定版，面向 Zotero 11。沿用 `stdio` 和个人库默认配置，不需要 Zotero 插件或 API 密钥。
 
@@ -10,6 +10,10 @@
 - 群组库默认关闭。可显式发现全部群组，或只同步指定 ID。各库独立跟踪版本、附件和批注；某个群组不可用时保留其最近的快照。
 - 启动时读取离线快照。后台分页同步、检查删除和库切换，失败时退避；没有可用索引时不发布缺失引文警告。
 - 提供 Linux x86_64、macOS arm64/x86_64、Windows x86_64 的自动打包与 SHA-256 清单，以及隔离的 Zotero 11 Linux 实机测试脚本。
+
+## [1.0.0](https://github.com/zhongyangchuwu/Zotero-LSP/tree/v1.0.0)（仅源码标签）
+
+macOS arm64 构建未能分配到运行器，未发布二进制包。1.0.1 更换了该平台的构建镜像，语言服务器功能不变。
 
 ## 0.1.0
 

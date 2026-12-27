@@ -1,6 +1,6 @@
 [package]
 name = "zotero-lsp"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 description = "Zotero-LSP: read-only Zotero citation and annotation language server"
 repository = "https://github.com/zhongyangchuwu/Zotero-LSP"

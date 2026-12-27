@@ -6,14 +6,14 @@
 
 从 [Zotero-LSP 最新稳定版](https://github.com/zhongyangchuwu/Zotero-LSP/releases/latest) 下载对应平台的压缩包，用同一版本的 [SHA256SUMS.txt](https://github.com/zhongyangchuwu/Zotero-LSP/releases/latest/download/SHA256SUMS.txt) 核对 SHA-256。解压后把 `zotero-lsp`（Windows 为 `zotero-lsp.exe`）放入 `PATH`。
 
-| 平台 | v1.0.0 下载 |
+| 平台 | v1.0.1 下载 |
 | --- | --- |
-| Linux x86_64 | [zotero-lsp-v1.0.0-x86_64-unknown-linux-gnu.tar.gz](https://github.com/zhongyangchuwu/Zotero-LSP/releases/download/v1.0.0/zotero-lsp-v1.0.0-x86_64-unknown-linux-gnu.tar.gz) |
-| macOS Apple 芯片 | [zotero-lsp-v1.0.0-aarch64-apple-darwin.tar.gz](https://github.com/zhongyangchuwu/Zotero-LSP/releases/download/v1.0.0/zotero-lsp-v1.0.0-aarch64-apple-darwin.tar.gz) |
-| macOS Intel | [zotero-lsp-v1.0.0-x86_64-apple-darwin.tar.gz](https://github.com/zhongyangchuwu/Zotero-LSP/releases/download/v1.0.0/zotero-lsp-v1.0.0-x86_64-apple-darwin.tar.gz) |
-| Windows x86_64 | [zotero-lsp-v1.0.0-x86_64-pc-windows-msvc.zip](https://github.com/zhongyangchuwu/Zotero-LSP/releases/download/v1.0.0/zotero-lsp-v1.0.0-x86_64-pc-windows-msvc.zip) |
+| Linux x86_64 | [zotero-lsp-v1.0.1-x86_64-unknown-linux-gnu.tar.gz](https://github.com/zhongyangchuwu/Zotero-LSP/releases/download/v1.0.1/zotero-lsp-v1.0.1-x86_64-unknown-linux-gnu.tar.gz) |
+| macOS Apple 芯片 | [zotero-lsp-v1.0.1-aarch64-apple-darwin.tar.gz](https://github.com/zhongyangchuwu/Zotero-LSP/releases/download/v1.0.1/zotero-lsp-v1.0.1-aarch64-apple-darwin.tar.gz) |
+| macOS Intel | [zotero-lsp-v1.0.1-x86_64-apple-darwin.tar.gz](https://github.com/zhongyangchuwu/Zotero-LSP/releases/download/v1.0.1/zotero-lsp-v1.0.1-x86_64-apple-darwin.tar.gz) |
+| Windows x86_64 | [zotero-lsp-v1.0.1-x86_64-pc-windows-msvc.zip](https://github.com/zhongyangchuwu/Zotero-LSP/releases/download/v1.0.1/zotero-lsp-v1.0.1-x86_64-pc-windows-msvc.zip) |
 
-上表对应 [v1.0.0 校验清单](https://github.com/zhongyangchuwu/Zotero-LSP/releases/download/v1.0.0/SHA256SUMS.txt)。也可以在 [Zotero-LSP 源码仓库](https://github.com/zhongyangchuwu/Zotero-LSP)根目录运行 `just install`，或直接执行：
+上表对应 [v1.0.1 校验清单](https://github.com/zhongyangchuwu/Zotero-LSP/releases/download/v1.0.1/SHA256SUMS.txt)。也可以在 [Zotero-LSP 源码仓库](https://github.com/zhongyangchuwu/Zotero-LSP)根目录运行 `just install`，或直接执行：
 
 ```sh
 cargo install --locked --path .
